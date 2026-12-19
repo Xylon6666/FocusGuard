@@ -1,4 +1,5 @@
 #include "app.h"
+#include "ui.h"
 #include <commctrl.h>
 #include <string.h>
 
@@ -215,6 +216,19 @@ void AppStateText(wchar_t* out, int cch)
     lstrcpynW(out, g_state, cch);
 }
 
+/* 现算状态：设置页的页头不能只靠 1 秒一次的心跳，否则改完配置/到点/切前台
+   都要等下一个 tick 才刷新，看着就是"状态显示延迟"。
+   这里不做时间上的去抖——去抖反而会留下"点完开关还显示上一秒状态"的闪现；
+   单次成本是一次 GetForegroundWindow + 进程名查询，重绘路径上一次只调一次，可以忽略。 */
+void AppRefreshStateNow(void)
+{
+    time_t now = time(NULL);
+    BOOL fs      = g_cfg.pauseOnFullscreen ? IsFullscreenFg() : FALSE;
+    BOOL wl      = (g_cfg.wlCount > 0) ? WhitelistHit() : FALSE;
+    BOOL outside = g_cfg.scheduleEnabled ? !InSchedule() : FALSE;
+    BuildState(now, fs, wl, outside);
+}
+
 /* ==================== 托盘 ==================== */
 static void TipText(wchar_t* out, int cch)
 {
@@ -279,6 +293,291 @@ static void TrayRemove(void)
     nid.uID    = 1;
     Shell_NotifyIconW(NIM_DELETE, &nid);
     g_trayAdded = FALSE;
+}
+
+/* ==================== 启动提示（自绘小卡片） ====================
+   系统托盘气泡会转成 Windows 通知，用户关了通知/开着专注助手时直接被吞掉，
+   "程序已经跑起来了"这件事就没人告诉用户。这里自己画一张右下角小卡片：
+   3.5 秒自动消失、点一下就关、WS_EX_NOACTIVATE 不抢焦点、也不进任务栏。
+
+   渲染用分层窗口（UpdateLayeredWindow + 32bpp 逐像素 alpha），不再用 SetWindowRgn——
+   区域掩码只有 1 位，圆角和圆点一定是锯齿；这里圆角/圆点按 4×4 子采样算覆盖率，
+   文字用灰度抗锯齿遮罩再合成，边缘是连续的 alpha。 */
+#define APP_HINT_CLASS L"FocusGuard.HintWindow"
+
+static HWND  s_hintWnd  = NULL;
+static HFONT s_hintFont = NULL;
+static wchar_t s_hintText[192] = L"";
+static int   s_hintDpi  = 96;
+
+static int SDip(int v) { return MulDiv(v, s_hintDpi, 96); }
+
+/* 点在圆角矩形内？r 是圆角半径（像素） */
+static BOOL InRoundRect(float px, float py, float w, float h, float r)
+{
+    if (px < 0.0f || py < 0.0f || px > w || py > h) return FALSE;
+    float cx = px < r ? r : (px > w - r ? w - r : px);
+    float cy = py < r ? r : (py > h - r ? h - r : py);
+    if (cx == px || cy == py) return TRUE;
+    float dx = px - cx, dy = py - cy;
+    return (dx * dx + dy * dy) <= r * r;
+}
+
+/* 圆角矩形在 (px,py) 的覆盖率：4×4 子采样，返回 0..16 */
+static int CovRoundRect(float px, float py, float w, float h, float r)
+{
+    int n = 0;
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++)
+            if (InRoundRect(px + (i + 0.5f) * 0.25f, py + (j + 0.5f) * 0.25f, w, h, r)) n++;
+    return n;
+}
+
+static int CovCircle(float px, float py, float cx, float cy, float r)
+{
+    int n = 0;
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            float dx = px + (i + 0.5f) * 0.25f - cx;
+            float dy = py + (j + 0.5f) * 0.25f - cy;
+            if (dx * dx + dy * dy <= r * r) n++;
+        }
+    return n;
+}
+
+static LRESULT CALLBACK HintProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_LBUTTONUP:
+        DestroyWindow(h);
+        return 0;
+    case WM_TIMER:
+        KillTimer(h, 1);
+        DestroyWindow(h);
+        return 0;
+    case WM_DESTROY:
+        if (s_hintWnd == h) s_hintWnd = NULL;
+        return 0;
+    }
+    (void)wp; (void)lp;
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* 把文字画成灰度遮罩，用于逐像素合成（GDI 的 ClearType 只对不透明背景友好） */
+static void TextMask(const wchar_t* s, HFONT f, int w, int h, int left, int right,
+                     BYTE* dst)
+{
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = w;
+    bi.bmiHeader.biHeight      = -h;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    HDC screen = GetDC(NULL);
+    void* bits = NULL;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HDC dc = CreateCompatibleDC(screen);
+    ReleaseDC(NULL, screen);
+    if (!bmp || !dc) {
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        return;
+    }
+    HGDIOBJ ob = SelectObject(dc, bmp);
+    RECT all = { 0, 0, w, h };
+    HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
+    FillRect(dc, &all, black);
+    DeleteObject(black);
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    HGDIOBJ of = SelectObject(dc, f);
+    RECT tr = { left, 0, right, h };
+    DrawTextW(dc, s, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+    SelectObject(dc, of);
+
+    /* 只取亮度当覆盖率 */
+    const BYTE* src = (const BYTE*)bits;
+    for (int i = 0; i < w * h; i++) {
+        int r = src[i * 4 + 2], g = src[i * 4 + 1], b = src[i * 4 + 0];
+        int v = (r > g ? (r > b ? r : b) : (g > b ? g : b));
+        dst[i] = (BYTE)v;
+    }
+
+    SelectObject(dc, ob);
+    DeleteObject(bmp);
+    DeleteDC(dc);
+}
+
+static void ShowStartHint(const wchar_t* text)
+{
+    if (s_hintWnd && IsWindow(s_hintWnd)) {
+        DestroyWindow(s_hintWnd);
+        s_hintWnd = NULL;
+    }
+
+    s_hintDpi = g_dpi > 0 ? g_dpi : 96;
+    lstrcpynW(s_hintText, text, _countof(s_hintText));
+    UiThemeRefresh();     /* 卡片颜色取自当前调色板，画之前先同步一次系统深浅色 */
+
+    static BOOL clsDone = FALSE;
+    if (!clsDone) {
+        WNDCLASSEXW hc;
+        ZeroMemory(&hc, sizeof(hc));
+        hc.cbSize        = sizeof(hc);
+        hc.lpfnWndProc   = HintProc;
+        hc.hInstance     = g_hinst;
+        hc.hCursor       = LoadCursorW(NULL, IDC_ARROW);
+        hc.lpszClassName = APP_HINT_CLASS;
+        clsDone = RegisterClassExW(&hc) ? TRUE : FALSE;
+        if (!clsDone) return;
+    }
+
+    if (s_hintFont) { DeleteObject(s_hintFont); s_hintFont = NULL; }
+    s_hintFont = CreateFontW(-SDip(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                             L"Microsoft YaHei UI");
+
+    HDC screen = GetDC(NULL);
+    HGDIOBJ of = SelectObject(screen, s_hintFont);
+    SIZE sz;
+    GetTextExtentPoint32W(screen, s_hintText, (int)wcslen(s_hintText), &sz);
+    SelectObject(screen, of);
+    ReleaseDC(NULL, screen);
+
+    int pad = SDip(14), dot = SDip(8), gap = SDip(10);
+    int w  = pad + dot + gap + sz.cx + SDip(26);
+    int hh = SDip(38);
+    int rad = SDip(12);
+
+    /* 32bpp 画布：一次性算好 alpha 与颜色，再整块交给 DWM */
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = w;
+    bi.bmiHeader.biHeight      = -hh;
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    screen = GetDC(NULL);
+    void* bits = NULL;
+    HBITMAP dib = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    HDC mem = CreateCompatibleDC(screen);
+    ReleaseDC(NULL, screen);
+    if (!dib || !mem) {
+        if (dib) DeleteObject(dib);
+        if (mem) DeleteDC(mem);
+        return;
+    }
+    HGDIOBJ ob = SelectObject(mem, dib);
+
+    BYTE* px = (BYTE*)bits;
+    memset(px, 0, (size_t)w * hh * 4);
+
+    const float bw = (float)w, bh = (float)hh;
+    const float innerR = (float)(rad > 1 ? rad - 1 : 0);
+    float dotCx = (float)pad + dot * 0.5f, dotCy = bh * 0.5f, dotR = dot * 0.5f;
+
+    /* 这张卡片是分层窗口，不吃 D2D，所以颜色得自己从当前调色板取，
+       否则深色模式下会从一块白卡里弹出来 */
+    const UiTh* th = UiTheme();
+    const float br = (float)((th->line >> 16) & 0xFF), bgc = (float)((th->line >> 8) & 0xFF), bb = (float)(th->line & 0xFF);
+    const float wr = (float)((th->card >> 16) & 0xFF), wg = (float)((th->card >> 8) & 0xFF), wb = (float)(th->card & 0xFF);
+    const float ar = (float)((th->accent >> 16) & 0xFF), ag = (float)((th->accent >> 8) & 0xFF), ab2 = (float)(th->accent & 0xFF);
+
+    for (int y = 0; y < hh; y++) {
+        for (int x = 0; x < w; x++) {
+            int co = CovRoundRect((float)x, (float)y, bw, bh, (float)rad);
+            if (!co) {
+                /* 完全在外面，只可能是圆点探进来（不会发生），直接跳过 */
+                int cd = CovCircle((float)x, (float)y, dotCx, dotCy, dotR);
+                if (!cd) continue;
+            }
+            /* 圆形内部采样：外圈算描边 */
+            int ci = CovRoundRect((float)x, (float)y, bw - 2.0f, bh - 2.0f, innerR);
+            float a = co / 16.0f;
+            float border = (co - ci) / 16.0f;          /* 0..1，向边缘递增 */
+            if (border > 1.0f) border = 1.0f;
+            float r = wr + (br - wr) * border;
+            float g = wg + (bgc - wg) * border;
+            float b = wb + (bb - wb) * border;
+
+            int cd = CovCircle((float)x, (float)y, dotCx, dotCy, dotR);
+            if (cd) {
+                float da = cd / 16.0f;
+                r = r + (ar - r) * da;
+                g = g + (ag - g) * da;
+                b = b + (ab2 - b) * da;
+                if (da > a) a = da;
+            }
+
+            BYTE* p = px + ((size_t)y * w + x) * 4;
+            p[0] = (BYTE)(b + 0.5f);
+            p[1] = (BYTE)(g + 0.5f);
+            p[2] = (BYTE)(r + 0.5f);
+            p[3] = (BYTE)(a * 255.0f + 0.5f);
+        }
+    }
+
+    /* 文字：灰度遮罩叠上去 */
+    {
+        BYTE* mask = (BYTE*)malloc((size_t)w * hh);
+        if (mask) {
+            memset(mask, 0, (size_t)w * hh);
+            TextMask(s_hintText, s_hintFont, w, hh, pad + dot + gap, w - SDip(10), mask);
+            const float tr = (float)((th->text >> 16) & 0xFF), tg = (float)((th->text >> 8) & 0xFF), tb = (float)(th->text & 0xFF);
+            for (int i = 0; i < w * hh; i++) {
+                if (!mask[i]) continue;
+                float ta = mask[i] / 255.0f;
+                BYTE* p = px + (size_t)i * 4;
+                p[0] = (BYTE)(p[0] + (tb - p[0]) * ta);
+                p[1] = (BYTE)(p[1] + (tg - p[1]) * ta);
+                p[2] = (BYTE)(p[2] + (tr - p[2]) * ta);
+            }
+            free(mask);
+        }
+    }
+
+    /* 落在鼠标所在那块屏的工作区右下角（双屏时不会跑到另一块屏去找） */
+    POINT pt;
+    GetCursorPos(&pt);
+    HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    RECT work;
+    if (GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+    else SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    POINT dst = { work.right - w - SDip(8), work.bottom - hh - SDip(8) };
+    SIZE size = { w, hh };
+    POINT src = { 0, 0 };
+    BLENDFUNCTION bf;
+    bf.BlendOp             = AC_SRC_OVER;
+    bf.BlendFlags          = 0;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat         = AC_SRC_ALPHA;
+
+    s_hintWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                APP_HINT_CLASS, L"", WS_POPUP,
+                                dst.x, dst.y, w, hh, NULL, NULL, g_hinst, NULL);
+    if (!s_hintWnd) {
+        SelectObject(mem, ob);
+        DeleteObject(dib);
+        DeleteDC(mem);
+        return;
+    }
+
+    UpdateLayeredWindow(s_hintWnd, NULL, &dst, &size, mem, &src, 0, &bf, ULW_ALPHA);
+    ShowWindow(s_hintWnd, SW_SHOWNOACTIVATE);
+    SetTimer(s_hintWnd, 1, 3500, NULL);
+
+    SelectObject(mem, ob);
+    DeleteObject(dib);
+    DeleteDC(mem);
 }
 
 /* ==================== 暂停 / 提醒 ==================== */
@@ -544,36 +843,34 @@ static void ShowTrayMenu(void)
 
     void AppTrimWorkingSet(void);   /* 见下方定义 */
 
-    HMENU sub = CreatePopupMenu();
-    AppendMenuW(sub, MF_STRING, ID_PAUSE_10, L"暂停 10 分钟");
-    AppendMenuW(sub, MF_STRING, ID_PAUSE_30, L"暂停 30 分钟");
-    AppendMenuW(sub, MF_STRING, ID_PAUSE_60, L"暂停 1 小时");
-    AppendMenuW(sub, MF_STRING, ID_PAUSE_CUSTOM, L"暂停自定义时长…");
-    AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(sub, MF_STRING | (g_pauseUntil ? MF_ENABLED : MF_GRAYED),
-                ID_PAUSE_RESUME, L"恢复提醒");
+    /* 自绘菜单：一次性描述全部项，分隔线用 text == NULL 表示；
+       「暂停提醒」原来的子菜单摊平成一节，少一层跳转、也少一个窗口。 */
+    BOOL paused = (g_pauseUntil != 0);
+    UiMenuItem items[16];
+    int n = 0;
 
-    HMENU top = CreatePopupMenu();
-    AppendMenuW(top, MF_STRING, ID_TRAY_REMIND, L"立即提醒一次");
-    AppendMenuW(top, MF_STRING | (g_cfg.popupEnabled ? MF_CHECKED : 0),
-                ID_TRAY_POPUP, L"弹窗提醒");
-    AppendMenuW(top, MF_STRING | (g_cfg.soundEnabled ? MF_CHECKED : 0),
-                ID_TRAY_SOUND, L"提示音");
-    AppendMenuW(top, MF_STRING | (g_cfg.keepAwake ? MF_CHECKED : 0),
-                ID_TRAY_KEEP, L"保持屏幕常亮");
-    AppendMenuW(top, MF_BYPOSITION | MF_POPUP, (UINT_PTR)sub, L"暂停提醒");
-    AppendMenuW(top, MF_STRING, ID_TRAY_SETTINGS, L"打开设置");
-    AppendMenuW(top, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(top, MF_STRING, ID_TRAY_EXIT, L"退出程序");
+    items[n].text = L"立即提醒一次";   items[n].id = ID_TRAY_REMIND;   items[n].checked = 0; items[n].dis = 0; n++;
+    items[n].text = L"弹窗提醒";       items[n].id = ID_TRAY_POPUP;    items[n].checked = g_cfg.popupEnabled; items[n].dis = 0; n++;
+    items[n].text = L"提示音";         items[n].id = ID_TRAY_SOUND;    items[n].checked = g_cfg.soundEnabled; items[n].dis = 0; n++;
+    items[n].text = L"保持屏幕常亮";   items[n].id = ID_TRAY_KEEP;     items[n].checked = g_cfg.keepAwake;    items[n].dis = 0; n++;
 
-    SetForegroundWindow(g_hwndMain);
-    int cmd = (int)TrackPopupMenu(top, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-                                  pt.x, pt.y, 0, g_hwndMain, NULL);
-    DestroyMenu(top);
-    PostMessageW(g_hwndMain, WM_NULL, 0, 0);
+    items[n].text = NULL; items[n].id = 0; items[n].checked = 0; items[n].dis = 0; n++;
 
-    /* 弹出一次菜单会把 comctl32 / 主题 / 菜单窗口一并拉进进程（本机实测 +4.3 MB、+170 句柄），
-       菜单收起后立刻把页面还给系统，常驻值回到 0.2 MB 一档，下次弹菜单再按需换页。 */
+    items[n].text = L"暂停 10 分钟";   items[n].id = ID_PAUSE_10;      items[n].checked = 0; items[n].dis = 0; n++;
+    items[n].text = L"暂停 30 分钟";   items[n].id = ID_PAUSE_30;      items[n].checked = 0; items[n].dis = 0; n++;
+    items[n].text = L"暂停 1 小时";    items[n].id = ID_PAUSE_60;      items[n].checked = 0; items[n].dis = 0; n++;
+    items[n].text = L"暂停自定义时长…"; items[n].id = ID_PAUSE_CUSTOM; items[n].checked = 0; items[n].dis = 0; n++;
+    items[n].text = L"恢复提醒";       items[n].id = ID_PAUSE_RESUME;  items[n].checked = 0; items[n].dis = !paused; n++;
+
+    items[n].text = NULL; items[n].id = 0; items[n].checked = 0; items[n].dis = 0; n++;
+
+    items[n].text = L"打开设置";       items[n].id = ID_TRAY_SETTINGS; items[n].checked = 0; items[n].dis = 0; n++;
+    items[n].text = L"退出程序";       items[n].id = ID_TRAY_EXIT;     items[n].checked = 0; items[n].dis = 0; n++;
+
+    int cmd = UiMenuShow(g_hwndMain, pt.x, pt.y, items, n);
+
+    /* 弹一次菜单会把 D2D 目标与字体页面拉进进程，收起后立刻把页面还给系统，
+       常驻值回到 0.2 MB 一档，下次弹菜单再按需换页。 */
     AppTrimWorkingSet();
 
     switch (cmd) {
@@ -827,6 +1124,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
     SetTimer(g_hwndMain, TIMER_MAIN, 1000, NULL);
     SetTimer(g_hwndMain, 3, 3000, NULL);   /* 启动 3 秒后收缩一次工作集 */
 
+    /* 启动提示：右下角小卡片，3.5 秒自动消失（不用系统通知，避免被通知设置吞掉） */
+    ShowStartHint(L"专注守卫已开始运行 · 双击托盘图标打开设置");
+
     /* 调试/验证用参数 */
     if (lpCmdLine && lpCmdLine[0]) {
         if (wcsstr(lpCmdLine, L"--settings")) SettingsOpen(g_hwndMain);
@@ -835,7 +1135,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR lpCmdLine, int nSho
 
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0)) {
-        if (SettingsIsOpen() && IsDialogMessageW(GetForegroundWindow(), &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

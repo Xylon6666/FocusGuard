@@ -142,6 +142,7 @@ void CfgDefaults(AppSettings* s)
 
     s->autoStart = FALSE;
     s->keepAwake = FALSE;
+    s->theme     = 0;                                 /* 0 跟随系统 1 浅色 2 深色 */
 }
 
 /* ---------- 路径 ---------- */
@@ -269,7 +270,10 @@ static void ApplyKey(AppSettings* s, const wchar_t* k, const wchar_t* v)
     else if (!_wcsicmp(k, L"fullscreen_on")) s->pauseOnFullscreen = RwInt(v) ? TRUE : FALSE;
     else if (!_wcsicmp(k, L"autostart"))  s->autoStart = RwInt(v) ? TRUE : FALSE;
     else if (!_wcsicmp(k, L"keep_awake")) s->keepAwake = RwInt(v) ? TRUE : FALSE;
-    else if (!_wcsicmp(k, L"count"))      s->wlCount = RwInt(v);
+    else if (!_wcsicmp(k, L"theme"))      s->theme = RwInt(v);
+    /* count 只是个提示：真正以 item= 行数为准，否则先读 count 再逐行 append 会把同一批
+       条目重复塞一遍（count=3 + 3 行 item 变成 6 条，前 3 条还是空串） */
+    else if (!_wcsicmp(k, L"count"))      s->wlCount = 0;
     else if (!_wcsicmp(k, L"item")) {
         /* item=<名称> */
         if (s->wlCount < WL_MAX && *v) {
@@ -311,6 +315,7 @@ static void Normalize(AppSettings* s)
     s->edgeMode     = ClampI(s->edgeMode, 0, 2);
     s->edgeSecs     = ClampI(s->edgeSecs, 1, 10);
     s->edgeMonitor  = ClampI(s->edgeMonitor, 0, 1);
+    s->theme        = ClampI(s->theme, 0, 2);
     if (!s->edgeByPopup && !s->edgeBySound) s->edgeByPopup = TRUE;   /* 两个都不勾则等于没开 */
 
     if (!s->text[0])
@@ -460,6 +465,7 @@ void CfgSave(void)
     Cat(body, _countof(body), &n, L"[general]\r\n");
     Cat(body, _countof(body), &n, L"autostart=%d\r\n", g_cfg.autoStart ? 1 : 0);
     Cat(body, _countof(body), &n, L"keep_awake=%d\r\n", g_cfg.keepAwake ? 1 : 0);
+    Cat(body, _countof(body), &n, L"theme=%d\r\n", g_cfg.theme);
 
     /* UTF-8 无 BOM 写入 */
     int need = WideCharToMultiByte(CP_UTF8, 0, body, (int)n, NULL, 0, NULL, NULL);

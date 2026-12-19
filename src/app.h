@@ -117,6 +117,7 @@ struct AppSettings {
     /* 通用 */
     BOOL autoStart;
     BOOL keepAwake;            /* 保持屏幕常亮（不睡屏、不熄屏） */
+    int  theme;                /* 外观：0 跟随系统 1 浅色 2 深色 */
 };
 
 /* ---------------- 全局 ---------------- */
@@ -171,6 +172,7 @@ void  SettingsDestroy(void);
 /* ---------------- main.cpp ---------------- */
 void  AppOnSettingsChanged(void);    /* 设置变更后重排计时 */
 void  AppStateText(wchar_t* out, int cch);
+void  AppRefreshStateNow(void);      /* 按当前配置/前台窗口立刻重算状态文本（200ms 去抖） */
 void  AppTriggerReminder(void);
 void  AppSetAutoStart(BOOL on);
 BOOL  AppQueryAutoStart(void);
